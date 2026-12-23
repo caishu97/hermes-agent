@@ -371,6 +371,25 @@ class _MatrixPickerPrompt:
 _MatrixModelPickerPrompt = _MatrixChoicePickerPrompt = _MatrixPickerPrompt
 
 
+@dataclass
+class _MatrixClarifyPrompt:
+    """Pending reaction-based clarify prompt.
+
+    ``choices`` maps emoji -> choice index (int) or ``"__other__"`` (flip to text capture);
+    ``labels`` is the canonical choice list (for fallback resolution text).
+    """
+    chat_id: str
+    message_id: str
+    session_key: str
+    clarify_id: str
+    choices: dict
+    labels: list
+    requester_user_id: str | None = None
+    expires_at: float | None = None
+    resolved: bool = False
+    bot_reaction_events: dict[str, str] = field(default_factory=dict)
+
+
 # The homeserver rejects an event whose JSON exceeds 65,536 bytes (M_TOO_LARGE). Event content stays
 # under this budget so the envelope (ids, hashes, signatures) and E2EE's 4/3 base64 inflation still fit.
 _MAX_CONTENT_BYTES = 45_000
@@ -891,6 +910,10 @@ class MatrixAdapter(BasePlatformAdapter):
         self._approval_timeout_seconds = _env_number("MATRIX_APPROVAL_TIMEOUT_SECONDS", 300, int)
         self._model_picker_prompts_by_event: dict[str, _MatrixPickerPrompt] = {}
         self._choice_picker_prompts_by_event: dict[str, _MatrixPickerPrompt] = {}
+        # Pending clarify (hermes clarify tool) prompts: reaction-driven choices + Other (typed answer).
+        self._clarify_prompts_by_event: dict[str, _MatrixClarifyPrompt] = {}
+        self._clarify_prompts_by_id: dict[str, _MatrixClarifyPrompt] = {}
+        self._clarify_timeout_seconds = _env_number("MATRIX_CLARIFY_TIMEOUT_SECONDS", 3600, int)
         # Authz lists: scoped env → this profile's YAML (``allowed_users`` / ``ignore_user_patterns``,
         # seeded by the bridge) → empty. Under multiplex os.environ is the DEFAULT profile's allowlist,
         # which must not decide who approves tool calls on a secondary bot.
@@ -1647,15 +1670,16 @@ class MatrixAdapter(BasePlatformAdapter):
 
     async def _send_reaction_prompt(
         self, chat_id: str, text: str, metadata: Optional[dict], make_prompt, registry: dict, emojis,
-        label: str) -> SendResult:
+        label: str, *, timeout_seconds: Optional[float] = None) -> SendResult:
         """Send *text*, register ``make_prompt(message_id, requester, expires_at)`` under
         the resulting event, then seed the bot's reaction controls (recording their IDs)."""
         result = await self.send(chat_id, text, metadata=metadata)
         if not result.success or not result.message_id:
             return result
+        ttl = self._approval_timeout_seconds if timeout_seconds is None else timeout_seconds
         prompt = make_prompt(
             result.message_id, str((metadata or {}).get("requester_user_id") or "") or None,
-            time.monotonic() + max(self._approval_timeout_seconds, 0))
+            time.monotonic() + max(ttl, 0))
         registry[result.message_id] = prompt
         for emoji in emojis:
             try:
@@ -1761,6 +1785,189 @@ class MatrixAdapter(BasePlatformAdapter):
         return await self._send_picker(
             chat_id, lines, emoji_choices, session_key, on_choice_selected, metadata,
             self._choice_picker_prompts_by_event, "choice picker")
+
+    # -- clarify (structured multiple-choice questions) ----------------------
+
+    _CLARIFY_YES_LABELS = {
+        "执行", "是", "确认", "同意", "允许", "可以", "好", "好的",
+        "yes", "y", "ok", "okay", "approve", "approved", "run", "go", "proceed", "confirm", "allow",
+    }
+    _CLARIFY_NO_LABELS = {
+        "不执行", "否", "取消", "拒绝", "跳过", "不要", "不用", "不",
+        "no", "n", "cancel", "deny", "denied", "reject", "skip", "abort", "stop", "dismiss",
+    }
+    _CLARIFY_OTHER_SEL = "__other__"
+    _CLARIFY_OTHER_EMOJI = "✏️"
+
+    @staticmethod
+    def _clarify_norm_label(label: str) -> str:
+        import re as _re
+        text = str(label or "").strip().lower()
+        text = _re.sub(r"\s*\(recommended\)\s*$", "", text)
+        return text.strip()
+
+    def _clarify_emoji_map(self, labels: list[str]) -> dict[str, Any]:
+        """Map emoji -> choice index (or "__other__") for a clarify prompt.
+
+        Common yes/no options get ✅/❌ so "执行/不执行" prompts read naturally; other options
+        fall back to numbered keycaps. An "Other (type your answer)" emoji flips the clarify
+        into text-capture mode instead of resolving it.
+        """
+        used: set[str] = set()
+        mapping: dict[str, Any] = {}
+        keycaps = list(_MATRIX_CHOICE_PICKER_REACTIONS)
+
+        def _pick_keycap(idx: int) -> str:
+            order = keycaps[idx:] + keycaps[:idx]
+            for emoji in order:
+                if emoji not in used:
+                    return emoji
+            return keycaps[min(idx, len(keycaps) - 1)]
+
+        for idx, raw in enumerate(labels):
+            norm = self._clarify_norm_label(raw)
+            emoji = None
+            if norm in self._CLARIFY_YES_LABELS and "✅" not in used:
+                emoji = "✅"
+            elif norm in self._CLARIFY_NO_LABELS and "❌" not in used:
+                emoji = "❌"
+            if emoji is None:
+                emoji = _pick_keycap(idx)
+                while emoji in used:
+                    emoji = emoji + "\ufe0f"
+                    if emoji not in used:
+                        break
+                    emoji = _pick_keycap(idx)
+                    break
+            used.add(emoji)
+            mapping[emoji] = idx
+        other = self._CLARIFY_OTHER_EMOJI if self._CLARIFY_OTHER_EMOJI not in used else "❓"
+        if other in used:
+            other = "❔"
+        mapping[other] = self._CLARIFY_OTHER_SEL
+        return mapping
+
+    async def send_clarify(
+        self, chat_id: str, question: str, choices: Optional[list], clarify_id: str, session_key: str,
+        metadata: Optional[dict[str, Any]] = None,
+    ) -> SendResult:
+        """Render a clarify prompt as a Matrix reaction picker (+ ✏️ Other for typed answers).
+
+        No choices (open-ended) or multi-select prompts fall back to the base numbered-text
+        prompt so typed replies / "1,3" continue to work. A single reaction resolves the clarify
+        via ``tools.clarify_gateway.resolve_gateway_clarify``; ✏️ Other flips the entry into
+        text-capture mode (``mark_awaiting_text``). The reaction registry is keyed by the bot
+        message event id, so concurrent prompts and unrelated reactions cannot collide.
+        """
+        if not choices:
+            return await super().send_clarify(
+                chat_id=chat_id, question=question, choices=choices, clarify_id=clarify_id,
+                session_key=session_key, metadata=metadata)
+        if not self._client:
+            return SendResult(success=False, error="Not connected")
+        canonical = None
+        try:
+            from tools import clarify_gateway as _cg
+            entry = _cg._entries.get(clarify_id)
+            if entry is not None:
+                if getattr(entry, "multi_select", False):
+                    return await super().send_clarify(
+                        chat_id=chat_id, question=question, choices=choices, clarify_id=clarify_id,
+                        session_key=session_key, metadata=metadata)
+                if entry.choices:
+                    canonical = [str(c) for c in entry.choices]
+        except Exception:
+            canonical = None
+        labels = list(canonical if canonical is not None else [str(c) for c in (choices or [])])
+        if not labels:
+            return await super().send_clarify(
+                chat_id=chat_id, question=question, choices=choices, clarify_id=clarify_id,
+                session_key=session_key, metadata=metadata)
+        emoji_map = self._clarify_emoji_map(labels)
+        lines = [f"❓ {question}", ""]
+        for emoji, sel in emoji_map.items():
+            if sel == self._CLARIFY_OTHER_SEL:
+                lines.append(f"{emoji} {t('platform.matrix.clarify.other_line')}")
+            else:
+                lines.append(f"{emoji} {labels[sel]}")
+        lines += ["", t("platform.matrix.clarify.react_hint")]
+
+        def _make(message_id, requester, expires_at):
+            return _MatrixClarifyPrompt(
+                chat_id=chat_id, message_id=message_id, session_key=session_key,
+                clarify_id=clarify_id, choices=emoji_map, labels=labels,
+                requester_user_id=requester, expires_at=expires_at)
+
+        result = await self._send_reaction_prompt(
+            chat_id, "\n".join(lines), metadata, _make, self._clarify_prompts_by_event,
+            tuple(emoji_map.keys()), "clarify", timeout_seconds=self._clarify_timeout_seconds)
+        if result.success and result.message_id:
+            prompt = self._clarify_prompts_by_event.get(result.message_id)
+            if prompt is not None:
+                self._clarify_prompts_by_id[clarify_id] = prompt
+        return result
+
+    async def retire_clarify_card(self, clarify_id: str, notice: str) -> None:
+        """Gateway ended a clarify without a pick (timeout / reset / typed answer): redact the
+        bot's reaction controls and post the terminal notice on the prompt message."""
+        prompt = self._clarify_prompts_by_id.pop(clarify_id, None)
+        if prompt is None or prompt.resolved:
+            return
+        prompt.resolved = True
+        self._clarify_prompts_by_event.pop(prompt.message_id, None)
+        await self._redact_bot_approval_reactions(prompt.chat_id, prompt)
+        try:
+            await self.send(prompt.chat_id, notice, reply_to=prompt.message_id)
+        except Exception as exc:
+            logger.debug("Matrix: failed to send clarify retire notice: %s", exc)
+
+    async def _handle_clarify_reaction(self, room_id: str, reacts_to: str, key: str, sender: str) -> bool:
+        """Resolve a pending clarify from a reaction (choice) or flip to text capture (Other)."""
+        handled, prompt, selection = await self._claim_reaction_prompt(
+            self._clarify_prompts_by_event, room_id, reacts_to, key, sender, "clarify",
+            t("platform.matrix.clarify.invalid_reaction"), self._expire_matrix_clarify_prompt)
+        if selection is None:
+            return handled
+        prompt.resolved = True
+        self._clarify_prompts_by_event.pop(reacts_to, None)
+        self._clarify_prompts_by_id.pop(prompt.clarify_id, None)
+        await self._redact_bot_approval_reactions(room_id, prompt)
+        try:
+            from tools import clarify_gateway as _cg
+            if selection == self._CLARIFY_OTHER_SEL:
+                if _cg.mark_awaiting_text(prompt.clarify_id):
+                    self._clarify_prompts_by_id[prompt.clarify_id] = prompt
+                    await self.send(room_id, t("platform.matrix.clarify.awaiting"), reply_to=reacts_to)
+                else:
+                    await self.send(room_id, t("platform.matrix.clarify.expired"), reply_to=reacts_to)
+                return True
+            answer = None
+            try:
+                entry = _cg._entries.get(prompt.clarify_id)
+                if entry is not None and entry.choices and isinstance(selection, int) \
+                        and 0 <= selection < len(entry.choices):
+                    answer = str(entry.choices[selection])
+            except Exception:
+                answer = None
+            if answer is None and isinstance(selection, int) and 0 <= selection < len(prompt.labels):
+                answer = str(prompt.labels[selection])
+            if answer is not None and _cg.resolve_gateway_clarify(prompt.clarify_id, answer):
+                logger.info("Matrix reaction resolved clarify (id=%s, choice_index=%s, user=%s)",
+                            prompt.clarify_id, selection, sender)
+                await self.send(room_id, t("platform.matrix.clarify.resolved", choice=answer), reply_to=reacts_to)
+            else:
+                await self.send(room_id, t("platform.matrix.clarify.expired"), reply_to=reacts_to)
+        except Exception as exc:
+            logger.error("Failed to resolve clarify from Matrix reaction: %s", exc)
+        return True
+
+    async def _expire_matrix_clarify_prompt(self, room_id: str, target_event_id: str, prompt: Any) -> None:
+        prompt.resolved = True
+        self._clarify_prompts_by_event.pop(target_event_id, None)
+        self._clarify_prompts_by_id.pop(getattr(prompt, "clarify_id", ""), None)
+        await self._redact_bot_approval_reactions(room_id, prompt)
+        await self._send_invalid_reaction_feedback(
+            room_id, target_event_id, t("platform.matrix.clarify.expired"))
 
     def format_message(self, content: str) -> str:
         """Markdown passes through; strip image markdown (media is uploaded separately)."""
@@ -2506,7 +2713,7 @@ class MatrixAdapter(BasePlatformAdapter):
             key = str(getattr(relates_to, "key", ""))
         logger.info("Matrix: reaction %s from %s on %s in %s", key, sender, reacts_to, room_id)
         for handler in (self._handle_approval_reaction, self._handle_model_picker_reaction,
-                        self._handle_choice_picker_reaction):
+                        self._handle_choice_picker_reaction, self._handle_clarify_reaction):
             if await handler(room_id, reacts_to, key, sender):
                 return
 

@@ -1349,6 +1349,13 @@ platform:
       verb_switch_model: "切换模型"
       verb_apply_selection: "应用所选项"
       failed: "{action}失败：{error}"
+    clarify:
+      react_hint: "点表情选择，或回复选项编号/文字。"
+      other_line: "其他（直接输入答案）"
+      awaiting: "✏️ 请直接输入你的回答。"
+      resolved: "✅ 已选择：{choice}"
+      expired: "⏳ 此提示已过期——请发送新的请求。"
+      invalid_reaction: "该表情回应不在可用选项之列。"
     reaction:
       unauthorized: "只有已授权的 Matrix 用户才能使用这些控件。"
       not_requester: "只有发起此操作的用户才能使用这些控件。"
